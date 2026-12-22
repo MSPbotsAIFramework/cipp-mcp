@@ -44,7 +44,7 @@ async def test_default_registers_no_generated_tool_and_grant_registers_all():
     base = {t.name for t in await create_mcp_server().list_tools()}
     granted = await create_mcp_server(check_grant=lambda n: True).list_tools()
     gen = [t for t in granted if t.name not in base]
-    assert len(gen) == len(OPS) == 27
+    assert len(gen) == len(OPS) == 32
     assert all(t.meta["requiresExplicitGrant"] is True for t in gen)
     assert {o["name"] for o in OPS}.isdisjoint(base)  # hand-written tools are untouched
 

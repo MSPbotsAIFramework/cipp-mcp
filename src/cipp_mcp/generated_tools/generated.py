@@ -103,6 +103,7 @@ def _ptype(p):
 def _build_fn(op, client_factory, check_grant, guard=None):
     gated = True  # every generated tool is off by default (lead supplement 2026-12-22 11:45), reads included
     confirm_needed = op["cls"] in ("write", "high_risk")
+    is_write = confirm_needed or op["method"] != "GET"  # writes (incl. GET-typed writes) are never marked retryable
     sig = []
     for p in op["params"]:
         desc = p["desc"] or p["wire"]
@@ -191,7 +192,7 @@ def _build_fn(op, client_factory, check_grant, guard=None):
         try:
             data = await client.request(op["method"], path, **kwargs)
         except httpx.HTTPError:
-            return error_envelope("upstream_error", "Network error calling the vendor API.", True)
+            return error_envelope("upstream_error", "Network error calling the vendor API.", not is_write)
         except Exception as exc:  # vendor client errors carry status_code
             st = getattr(exc, "status_code", None)
             if st is None:
@@ -201,9 +202,9 @@ def _build_fn(op, client_factory, check_grant, guard=None):
             if getattr(exc, "_code", None) and callable(getattr(exc, "to_envelope", None)):
                 return exc.to_envelope()  # vendor error with an explicit, actionable code (e.g. delegation not configured)
             msg = str(exc)
-            if op["method"] != "GET":
+            if is_write:
                 msg = "Could not confirm the change. Verify before retrying."
-            return error_envelope(code, msg, op["method"] == "GET" and (st == 429 or st >= 500), st)
+            return error_envelope(code, msg, (not is_write) and (st == 429 or st >= 500), st)
         if data is None:
             return json.dumps({"ok": True})
         return render(data)
