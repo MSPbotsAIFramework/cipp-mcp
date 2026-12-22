@@ -12,8 +12,17 @@ from cipp_mcp import api_client, server
 from cipp_mcp.api_client import CippCredentials
 from cipp_mcp.generated_tools.generated_ops import OPS
 from cipp_mcp.server import create_mcp_server
+from cipp_mcp.generated_tools import generated
 
 BASE = "https://cipp.example.test"
+
+
+@pytest.fixture(autouse=True)
+def _all_classes(monkeypatch):
+    """These tests cover every operation class; production serves reads only (generated.SERVED)."""
+    kw = dict(generated.register.__kwdefaults__)
+    kw["served"] = ("read", "restricted_read", "write", "high_risk")
+    monkeypatch.setattr(generated.register, "__kwdefaults__", kw)
 
 
 @pytest.fixture(autouse=True)

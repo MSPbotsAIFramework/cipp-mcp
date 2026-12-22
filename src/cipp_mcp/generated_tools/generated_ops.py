@@ -3,7 +3,7 @@ SPEC_VERSION = 'cipp-spec 1.0.0 / cipp-tools-spec 1.0.0'
 OPS = [{'name': 'cipp_get_list_scheduled_items',
   'method': 'GET',
   'path': '/ListScheduledItems',
-  'cls': 'read',
+  'cls': 'restricted_read',
   'summary': 'List Scheduled Items. Retrieves a list of scheduled items',
   'params': [{'py': 'show_hidden',
               'wire': 'ShowHidden',

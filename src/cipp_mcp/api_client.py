@@ -332,6 +332,7 @@ class GeneratedClient:
         params: dict[str, Any] | None = None,
         json_body: Any = None,
         headers: dict[str, str] | None = None,
+        side_effect: bool = False,
         **_unused: Any,
     ) -> Any:
         if _unused or headers or not path.startswith("/") or "/" in path[1:]:
@@ -342,5 +343,5 @@ class GeneratedClient:
             function,
             params=params,
             body=json_body,
-            replay=function not in _NO_REPLAY_FUNCTIONS,
+            replay=function not in _NO_REPLAY_FUNCTIONS and not side_effect,
         )
