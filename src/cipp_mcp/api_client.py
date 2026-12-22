@@ -191,12 +191,23 @@ class CippClient:
     async def post(self, function: str, body: Any = None, params: dict[str, Any] | None = None) -> Any:
         return await self.request("POST", function, params=params, body={} if body is None else body)
 
-    async def request(self, method: str, function: str, params: dict[str, Any] | None = None, body: Any = None) -> Any:
-        """Call ``{base}/api/{function}``; retries once with the alternate OAuth scope on 401."""
+    async def request(
+        self,
+        method: str,
+        function: str,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        *,
+        replay: bool = True,
+    ) -> Any:
+        """Call ``{base}/api/{function}``; retries once with the alternate OAuth scope on 401.
+
+        ``replay=False`` limits retries to HTTP 429 even for GET (a GET that changes state).
+        """
         if self.header_error:
             # A malformed URL header must never reach the network, token request included.
             raise CippError(400, self.header_error)
-        resp = await self._send(method, function, params, body, await self._bearers())
+        resp = await self._send(method, function, params, body, await self._bearers(), replay)
         if (
             resp.status_code == 401
             and not self._credentials.uses_api_key
@@ -204,11 +215,17 @@ class CippClient:
             and self._scopes()[1] not in self._tokens
         ):
             alternate = await self._token(self._scopes()[1])
-            resp = await self._send(method, function, params, body, [alternate])
+            resp = await self._send(method, function, params, body, [alternate], replay)
         return _handle(resp, method, function)
 
     async def _send(
-        self, method: str, function: str, params: dict[str, Any] | None, body: Any, bearers: list[str]
+        self,
+        method: str,
+        function: str,
+        params: dict[str, Any] | None,
+        body: Any,
+        bearers: list[str],
+        replay: bool = True,
     ) -> httpx.Response:
         url = f"{self.base_url}/api/{function}"
         query = {k: _param_value(v) for k, v in (params or {}).items() if v is not None}
@@ -235,7 +252,7 @@ class CippClient:
 
             # 429 is refused before processing, so any method may retry it; other
             # failures are retried only for reads, so a write never runs twice.
-            retryable = status == 429 or (method == "GET" and (status == 0 or status >= 500))
+            retryable = status == 429 or (replay and method == "GET" and (status == 0 or status >= 500))
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
@@ -289,3 +306,41 @@ def _error_message(resp: httpx.Response, function: str) -> str:
             if value:
                 return f"{fallback}: {str(value)[:500]}"
     return fallback
+
+
+# GET functions that change state: never replayed after a 5xx / network error (only on 429).
+_NO_REPLAY_FUNCTIONS = frozenset({"ExecExtensionSync"})
+
+
+class GeneratedClient:
+    """Adapter for the spec-generated tools (generated_tools/generated.py).
+
+    Wraps the per-request ``CippClient`` (same credentials, base URL, OAuth / API key handling and
+    header validation as the hand-written tools): the generated path ``/Function`` is sent as
+    ``{base}/api/Function`` and only the response body is returned. Reads are retried on 429/5xx
+    like the hand-written tools; writes (and state-changing GETs) are retried on 429 only.
+    """
+
+    def __init__(self, client: CippClient) -> None:
+        self._client = client
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        headers: dict[str, str] | None = None,
+        **_unused: Any,
+    ) -> Any:
+        if _unused or headers or not path.startswith("/") or "/" in path[1:]:
+            raise CippError(400, "Unsupported request shape")
+        function = path[1:]
+        return await self._client.request(
+            method.upper(),
+            function,
+            params=params,
+            body=json_body,
+            replay=function not in _NO_REPLAY_FUNCTIONS,
+        )
