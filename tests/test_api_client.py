@@ -643,3 +643,111 @@ async def test_results_without_a_list_are_returned_as_is(monkeypatch):
     rec = Recorder({"ListBPA": {"Data": "No BPA data", "Columns": None}})
     result = await _call(monkeypatch, rec, "cipp_list_bpa", {"tenantFilter": "example.com"})
     assert result == {"Data": "No BPA data", "Columns": None}
+
+
+# ---- writes: sent once, outcome reported consistently ----------------------
+
+from cipp_mcp.api_client import GeneratedClient  # noqa: E402
+
+_UNCERTAIN = [
+    ("5xx", lambda r: httpx.Response(503, text="down")),
+    ("timeout", lambda r: (_ for _ in ()).throw(httpx.ReadTimeout("slow", request=r))),
+    ("disconnect", lambda r: (_ for _ in ()).throw(httpx.RemoteProtocolError("gone", request=r))),
+    ("redirect", lambda r: httpx.Response(302, headers={"Location": "https://elsewhere.example/x"})),
+    ("empty", lambda r: httpx.Response(200, content=b"")),
+    ("non_json", lambda r: httpx.Response(200, text="<html>ok</html>")),
+]
+
+
+def _env(error: CippError) -> dict:
+    return json.loads(error.to_envelope())["error"]
+
+
+@pytest.mark.parametrize("kind,reply", _UNCERTAIN, ids=[k for k, _ in _UNCERTAIN])
+async def test_hand_written_write_outcome_unknown(monkeypatch, kind, reply):
+    rec = Recorder({"ExecDisableUser": reply})
+    out = await _call(monkeypatch, rec, "cipp_disable_user", {"tenantFilter": "t.onmicrosoft.com", "userId": USER_ID})
+    assert len(rec.calls("ExecDisableUser")) == 1  # sent once, redirect not followed
+    assert out["error"]["retryable"] is False
+    assert "may have executed" in out["error"]["message"] and "Check the current state" in out["error"]["message"]
+    assert len(rec.requests) == 1
+
+
+@pytest.mark.parametrize("kind,reply", _UNCERTAIN, ids=[k for k, _ in _UNCERTAIN])
+async def test_generated_write_outcome_unknown(kind, reply):
+    rec = Recorder({"AddThing": reply})
+    gc = GeneratedClient(_client(rec, API_KEY))
+    with pytest.raises(CippError) as e:
+        await gc.request("POST", "/AddThing", json_body={"a": 1})
+    assert len(rec.requests) == 1
+    assert e.value.write is True and e.value._code
+    err = _env(e.value)
+    assert err["retryable"] is False and "may have executed" in err["message"]
+
+
+async def test_write_429_not_executed_and_retryable_both_layers(monkeypatch):
+    rec = Recorder({"ExecDisableUser": lambda r: httpx.Response(429, headers={"Retry-After": "1"})})
+    out = await _call(monkeypatch, rec, "cipp_disable_user", {"tenantFilter": "t.onmicrosoft.com", "userId": USER_ID})
+    assert out["error"]["retryable"] is True and "Nothing was changed" in out["error"]["message"]
+    assert len(rec.calls("ExecDisableUser")) == 1
+    rec2 = Recorder({"AddThing": lambda r: httpx.Response(429)})
+    with pytest.raises(CippError) as e:
+        await GeneratedClient(_client(rec2, API_KEY)).request("POST", "/AddThing", json_body={})
+    err = _env(e.value)
+    assert len(rec2.requests) == 1 and err["retryable"] is True and "Nothing was changed" in err["message"]
+
+
+async def test_write_other_4xx_keeps_vendor_reason():
+    rec = Recorder({"AddThing": lambda r: httpx.Response(409, json={"Results": "Name already taken"})})
+    with pytest.raises(CippError) as e:
+        await GeneratedClient(_client(rec, API_KEY)).request("POST", "/AddThing", json_body={})
+    err = _env(e.value)
+    assert "Name already taken" in err["message"] and "may have executed" not in err["message"]
+    assert err["retryable"] is False and len(rec.requests) == 1
+
+
+@pytest.mark.parametrize("function", ["ListWhatever", "ExecExtensionSync", "ExecSomethingNew"])
+async def test_get_with_side_effect_is_never_replayed(function):
+    rec = Recorder({function: lambda r: httpx.Response(503, text="x")})
+    gc = GeneratedClient(_client(rec, API_KEY))
+    with pytest.raises(CippError) as e:
+        await gc.request("GET", f"/{function}", params={"a": 1}, side_effect=True)
+    assert len(rec.requests) == 1
+    err = _env(e.value)
+    assert err["retryable"] is False and "may have executed" in err["message"]
+
+
+async def test_plain_get_is_still_retried_by_generated_client():
+    answers = iter([httpx.Response(503), httpx.Response(200, json={"ok": 1})])
+    rec = Recorder({"ListThing": lambda r: next(answers)})
+    assert await GeneratedClient(_client(rec, API_KEY)).request("GET", "/ListThing") == {"ok": 1}
+    assert len(rec.requests) == 2
+
+
+async def test_get_side_effect_timeout_sent_once():
+    def boom(r):
+        raise httpx.ReadTimeout("slow", request=r)
+
+    rec = Recorder({"ExecActing": boom})
+    with pytest.raises(CippError) as e:
+        await GeneratedClient(_client(rec, API_KEY)).request("GET", "/ExecActing", side_effect=True)
+    assert len(rec.requests) == 1 and _env(e.value)["retryable"] is False
+
+
+async def test_redirect_not_followed_on_write():
+    rec = Recorder({"AddThing": lambda r: httpx.Response(307, headers={"Location": f"{BASE}/api/Other"})})
+    http = httpx.AsyncClient(transport=httpx.MockTransport(rec), follow_redirects=True)
+    with pytest.raises(CippError):
+        await CippClient(API_KEY, http).post("AddThing", {})
+    assert len(rec.requests) == 1
+
+
+async def test_secrets_and_bodies_never_logged_or_in_errors(caplog):
+    caplog.set_level("DEBUG")
+    secret_body = {"password": "hunter2-body-secret"}
+    rec = Recorder({"AddThing": lambda r: httpx.Response(503, text="down"), "token": _token_route([])})
+    with pytest.raises(CippError) as e:
+        await GeneratedClient(_client(rec, OAUTH)).request("POST", "/AddThing", json_body=secret_body)
+    text = caplog.text + str(e.value) + e.value.to_envelope() + repr(OAUTH)
+    for needle in ("hunter2-body-secret", "client-secret", "token-for-"):
+        assert needle not in text

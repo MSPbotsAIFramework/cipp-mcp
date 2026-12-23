@@ -81,6 +81,16 @@ def classify_status(status_code: int) -> tuple[str, bool]:
     return "upstream_error", True
 
 
+_UNKNOWN = (
+    "Result unknown: the change may have executed (it may already have been carried out). "
+    "Check the current state first; do not run it again before that."
+)
+_NOT_RUN = (
+    "Not executed (not carried out): CIPP is rate limiting (HTTP 429). Nothing was changed. "
+    "Wait a moment, then it can be sent again."
+)
+
+
 class CippError(Exception):
     def __init__(self, status_code: int, message: str, write: bool = False):
         self.status_code = status_code
@@ -94,9 +104,9 @@ class CippError(Exception):
         if self.write:
             if self.status_code == 429:
                 # refused before processing: nothing was changed
-                message, retryable = "Not executed: CIPP is rate limiting. Try again in a moment.", True
+                message, retryable = _NOT_RUN, True
             elif self.status_code < 400 or self.status_code >= 500 or self.status_code in (0, 408):
-                message = f"{message} The change may have executed; check the current state before trying again."
+                message = f"{message} {_UNKNOWN}"
                 retryable = False
         elif 300 <= self.status_code < 400:
             retryable = False  # a redirect is never followed, so repeating the call changes nothing
@@ -165,7 +175,9 @@ class CippClient:
             "scope": scope,
         }
         try:
-            resp = await self._client().post(url, data=form, headers={"Accept": "application/json"})
+            resp = await self._client().post(
+                url, data=form, headers={"Accept": "application/json"}, follow_redirects=False
+            )
         except httpx.RequestError as e:
             raise CippError(0, f"Network error requesting a CIPP access token: {type(e).__name__}") from e
         logger.info("cipp_api method=POST path=token status=%s", resp.status_code)
@@ -256,7 +268,9 @@ class CippClient:
             resp: httpx.Response | None = None
             error: CippError | None = None
             try:
-                resp = await self._client().request(method, url, params=query, json=body, headers=headers)
+                resp = await self._client().request(
+                    method, url, params=query, json=body, headers=headers, follow_redirects=False
+                )
                 status = resp.status_code
             except httpx.TimeoutException:
                 status, error = 0, CippError(0, f"Timed out calling CIPP ({method} {function})")
@@ -307,6 +321,8 @@ def _handle(resp: httpx.Response, method: str, function: str, write: bool = Fals
     if resp.status_code >= 300:  # redirects are never followed; the outcome is unknown
         raise CippError(resp.status_code, f"CIPP answered {function} with a redirect (HTTP {resp.status_code}).")
     if not resp.content or not resp.content.strip():
+        if write:  # an empty answer confirms nothing for a change
+            raise CippError(resp.status_code, f"CIPP answered {function} with an empty response.")
         return None
     try:
         return resp.json()
@@ -342,7 +358,8 @@ class _WriteError(CippError):
 
     def to_envelope(self) -> str:
         err = json.loads(super().to_envelope())
-        err["error"]["http_status"] = self.status_code
+        if self.status_code:
+            err["error"]["http_status"] = self.status_code
         return json.dumps(err, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -352,7 +369,8 @@ class GeneratedClient:
     Wraps the per-request ``CippClient`` (same credentials, base URL, OAuth / API key handling and
     header validation as the hand-written tools): the generated path ``/Function`` is sent as
     ``{base}/api/Function`` and only the response body is returned. Reads are retried on 429/5xx
-    like the hand-written tools; writes (and state-changing GETs) are retried on 429 only.
+    like the hand-written tools; a write, and any GET sent with ``side_effect=True``, is sent once
+    and never replayed.
     """
 
     def __init__(self, client: CippClient) -> None:

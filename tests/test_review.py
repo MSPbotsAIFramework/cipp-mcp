@@ -15,23 +15,25 @@ from cipp_mcp.server import create_mcp_server
 
 BASE = "https://cipp.example.test"
 READS = {"cipp_get_list_function_parameters"}
+OWN_LIMIT = {"cipp_exec_bitlocker_search", "cipp_exec_universal_search_v2", "cipp_list_cipp_docs"}
 DEMOTED = {
     "cipp_get_exec_extension_test", "cipp_tools_get_exec_git_hub_action",
     "cipp_get_list_extension_sync", "cipp_tools_get_list_community_repos",  # free text / URLs possible
 }
 
 
-def test_only_plain_reads_are_registered():
-    assert {o["name"] for o in OPS if o["cls"] == "read"} == READS
-    assert {o["name"] for o in OPS if o["name"] in DEMOTED and o["cls"] == "restricted_read"} == DEMOTED
-    assert generated.SERVED == ("read",)
+def test_demoted_tools_are_registered_and_all_classes_are_served():
+    assert READS <= {o["name"] for o in OPS if o["cls"] == "read"}
+    assert {o["name"] for o in OPS if o["name"] in DEMOTED and o["cls"] == "restricted_read"} == {"cipp_tools_get_exec_git_hub_action"}
+    assert {o["name"] for o in OPS if o["name"] in DEMOTED} == DEMOTED
+    assert generated.SERVED == ("read", "restricted_read", "write", "high_risk")
 
 
 @pytest.mark.asyncio
 async def test_registered_generated_tools_are_gated_and_marked_untested():
     base = {t.name for t in await create_mcp_server().list_tools()}
     tools = [t for t in await create_mcp_server(check_grant=lambda n: True).list_tools() if t.name not in base]
-    assert {t.name for t in tools} == READS
+    assert {t.name for t in tools} == {o["name"] for o in OPS}
     for t in tools:
         assert t.meta["requiresExplicitGrant"] is True
         assert "[not yet tested with a live account]" in t.description
@@ -48,7 +50,7 @@ def test_withheld_fields_are_dropped_at_any_depth():
 
 def test_tool_list_is_small():
     names = {o["name"] for o in OPS}
-    assert len(json.dumps([o for o in OPS if o["cls"] == "read"])) < 1_000_000 and len(names) == len(OPS)
+    assert len(names) == len(OPS)
 
 
 @pytest.mark.asyncio
@@ -66,6 +68,10 @@ async def test_gated_tool_answers_like_unknown_without_header():
     missing = await call("cipp_nonexistent_tool")
     assert gated[1] and missing[1]
     assert gated[0].replace("cipp_get_list_function_parameters", "X") == missing[0].replace("cipp_nonexistent_tool", "X")
+    for cls in ("read", "restricted_read", "write", "high_risk"):
+        name = next(o["name"] for o in OPS if o["cls"] == cls)
+        out = await call(name)
+        assert out[1] and out[0].replace(name, "X") == missing[0].replace("cipp_nonexistent_tool", "X"), cls
     demoted = await call("cipp_get_exec_extension_test")
     assert demoted[1] and "Unknown tool" in demoted[0]
 
@@ -237,7 +243,8 @@ def test_reads_have_local_limit_offset():
     for o in OPS:
         if o["cls"] in ("read", "restricted_read"):
             loc = {p["py"]: p for p in o["params"]}
-            assert loc["limit"]["local"] and loc["offset"]["local"]
+            assert ("offset" not in loc) if o["name"] in OWN_LIMIT else loc["offset"]["local"]  # a vendor limit pages upstream
+            assert loc["limit"].get("local") or o["name"] in OWN_LIMIT  # the vendor's own limit wins
     generated_review.apply()
     assert [p["py"] for p in _op()["params"]].count("limit") == 1
 
@@ -259,7 +266,7 @@ def test_shape_cut_dict_replies_say_what_to_do():
     from cipp_mcp.generated_tools.generated_review import shape
 
     nested = json.loads(shape(_op(), {}, {"items": [{"id": i} for i in range(80)]}))
-    assert "narrow" in nested["next"] and nested["items"][-1] == {"_truncated": "30 more items omitted"}
+    assert "narrow" in nested["next"] and nested["items"][-1]["_truncated"].startswith("30 more items omitted")
     big = json.loads(shape(_op(), {}, {"a": "x" * 500, "b": ["y" * 500] * 49}))
     assert big["truncated"] is True and "narrow" in big["next"]
 

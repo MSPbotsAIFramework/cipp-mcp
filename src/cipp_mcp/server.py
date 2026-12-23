@@ -194,6 +194,21 @@ def create_mcp_server(settings: Settings | None = None, check_grant: Callable[[s
         client = get_client_from_context()
         return GeneratedClient(client) if client is not None else None
 
-    generated.register(mcp, generated_client, check_grant=check_grant, shape=generated_review.shape)
+    class _Plain:
+        """Registers generated tools without an output schema (keeps tools/list small; answers are text)."""
+
+        def add_tool(self, fn, name=None, **kw):
+            mcp.add_tool(fn, name=name, structured_output=False, **kw)
+            schema = mcp._tool_manager.get_tool(name or fn.__name__).parameters
+            schema.pop("title", None)
+            for prop in schema.get("properties", {}).values():
+                prop.pop("title", None)
+                if prop.get("default", 0) is None:
+                    prop.pop("default")
+
+        def __getattr__(self, attr):
+            return getattr(mcp, attr)
+
+    generated.register(_Plain(), generated_client, check_grant=check_grant, shape=generated_review.shape)
 
     return mcp

@@ -1,5 +1,5 @@
 """Wiring tests for the spec-generated tools on the real server object: default-off, grant gating,
-confirm for changes, writes never replayed, bearer and /api URL from the request context."""
+no confirm parameter, writes never replayed, bearer and /api URL from the request context."""
 
 from __future__ import annotations
 
@@ -12,17 +12,8 @@ from cipp_mcp import api_client, server
 from cipp_mcp.api_client import CippCredentials
 from cipp_mcp.generated_tools.generated_ops import OPS
 from cipp_mcp.server import create_mcp_server
-from cipp_mcp.generated_tools import generated
 
 BASE = "https://cipp.example.test"
-
-
-@pytest.fixture(autouse=True)
-def _all_classes(monkeypatch):
-    """These tests cover every operation class; production serves reads only (generated.SERVED)."""
-    kw = dict(generated.register.__kwdefaults__)
-    kw["served"] = ("read", "restricted_read", "write", "high_risk")
-    monkeypatch.setattr(generated.register, "__kwdefaults__", kw)
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +44,7 @@ async def test_default_registers_no_generated_tool_and_grant_registers_all():
     base = {t.name for t in await create_mcp_server().list_tools()}
     granted = await create_mcp_server(check_grant=lambda n: True).list_tools()
     gen = [t for t in granted if t.name not in base]
-    assert len(gen) == len(OPS) == 32
+    assert len(gen) == len(OPS) == 896
     assert all(t.meta["requiresExplicitGrant"] is True for t in gen)
     assert {o["name"] for o in OPS}.isdisjoint(base)  # hand-written tools are untouched
 
@@ -65,7 +56,7 @@ async def test_denied_grant_does_not_call_vendor(monkeypatch):
     mcp = create_mcp_server(check_grant=lambda n: False)
     out = await _call(mcp, "cipp_get_list_function_parameters", {"module": "CIPPCore"})
     assert out["error"]["code"] == "unauthorized" and calls == []
-    out = await _call(mcp, "cipp_post_remove_scheduled_item", {"body": {"id": "x"}, "confirm": True})
+    out = await _call(mcp, "cipp_post_remove_scheduled_item", {"body": {"id": "x"}})
     assert out["error"]["code"] == "unauthorized" and calls == []
 
 
@@ -85,7 +76,7 @@ async def test_read_url_bearer_and_trimmed_result(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_write_needs_confirm_and_is_not_replayed_after_5xx(monkeypatch):
+async def test_write_needs_no_confirm_and_is_not_replayed_after_5xx(monkeypatch):
     calls = []
 
     def handler(request):
@@ -95,10 +86,9 @@ async def test_write_needs_confirm_and_is_not_replayed_after_5xx(monkeypatch):
     _transport(monkeypatch, handler)
     mcp = create_mcp_server(check_grant=lambda n: True)
     args = {"body": {"id": "row1"}}
-    assert (await _call(mcp, "cipp_post_remove_scheduled_item", args))["error"]["code"] == "invalid_argument"
-    assert calls == []
-    out = await _call(mcp, "cipp_post_remove_scheduled_item", {**args, "confirm": True})
+    out = await _call(mcp, "cipp_post_remove_scheduled_item", args)
     assert len(calls) == 1 and out["error"]["code"] == "upstream_error" and out["error"]["retryable"] is False
+    assert "may already have been carried out" in out["error"]["message"]
     assert calls[0].method == "POST" and calls[0].url.path == "/api/RemoveScheduledItem"
     assert json.loads(calls[0].content) == {"id": "row1"}
 
@@ -108,7 +98,7 @@ async def test_state_changing_get_is_not_replayed_after_5xx(monkeypatch):
     calls = []
     _transport(monkeypatch, lambda r: calls.append(r) or httpx.Response(502, json={"message": "x"}))
     mcp = create_mcp_server(check_grant=lambda n: True)
-    out = await _call(mcp, "cipp_get_exec_extension_sync", {"extension": "HaloPSA", "confirm": True})
+    out = await _call(mcp, "cipp_get_exec_extension_sync", {"extension": "HaloPSA"})
     assert len(calls) == 1 and out["error"]["http_status"] == 502
 
 
@@ -122,8 +112,8 @@ async def test_write_sent_once_on_429_and_read_retried_on_5xx(monkeypatch):
 
     _transport(monkeypatch, handler)
     mcp = create_mcp_server(check_grant=lambda n: True)
-    out = await _call(mcp, "cipp_post_exec_run_backup", {"confirm": True})
-    assert out["error"]["retryable"] is True and "Not executed" in out["error"]["message"]
+    out = await _call(mcp, "cipp_post_exec_run_backup", {})
+    assert out["error"]["retryable"] is True and "not carried out" in out["error"]["message"].lower()
     await _call(mcp, "cipp_get_list_function_parameters", {"module": "CIPPCore"})
     assert seq == {"w": [200], "r": []}
 
