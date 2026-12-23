@@ -26,7 +26,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ._arguments import EnvelopeFastMCP
-from .api_client import CippClient, CippCredentials
+from .api_client import CippClient, CippCredentials, GeneratedClient
 from .config import Settings
 
 HEADER_BASE_URL = "X-Base-Url"
@@ -166,8 +166,12 @@ class GatewayCredentialsMiddleware:
             request_id_var.reset(rid_token)
 
 
-def create_mcp_server(settings: Settings | None = None) -> FastMCP:
-    """Build the FastMCP server and register every tool."""
+def create_mcp_server(settings: Settings | None = None, check_grant: Callable[[str], bool] | None = None) -> FastMCP:
+    """Build the FastMCP server and register every tool.
+
+    Spec-generated tools (reads included) need an explicit grant: none is registered unless the
+    platform supplies ``check_grant``.
+    """
     mcp = EnvelopeFastMCP(
         name="cipp-mcp",
         instructions=INSTRUCTIONS,
@@ -183,5 +187,13 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
 
     for module in (core, tenants, identity, groups, mailboxes, security, standards, operations):
         module.register(mcp, client_factory)
+
+    from .generated_tools import generated
+
+    def generated_client() -> GeneratedClient | None:
+        client = get_client_from_context()
+        return GeneratedClient(client) if client is not None else None
+
+    generated.register(mcp, generated_client, check_grant=check_grant)
 
     return mcp
