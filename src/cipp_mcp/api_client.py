@@ -14,6 +14,7 @@
 """Async client for a CIPP instance's API ({base}/api/{Function})."""
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -80,15 +81,36 @@ def classify_status(status_code: int) -> tuple[str, bool]:
     return "upstream_error", True
 
 
+_UNKNOWN = (
+    "Result unknown: the change may have executed (it may already have been carried out). "
+    "Check the current state first; do not run it again before that."
+)
+_NOT_RUN = (
+    "Not executed (not carried out): CIPP is rate limiting (HTTP 429). Nothing was changed. "
+    "Wait a moment, then it can be sent again."
+)
+
+
 class CippError(Exception):
-    def __init__(self, status_code: int, message: str):
+    def __init__(self, status_code: int, message: str, write: bool = False):
         self.status_code = status_code
         self.message = message
+        self.write = write  # the failed call may have changed data
         super().__init__(f"CIPP API error {status_code}: {message}")
 
     def to_envelope(self) -> str:
         code, retryable = classify_status(self.status_code)
-        return error_envelope(code, self.message, retryable)
+        message = self.message
+        if self.write:
+            if self.status_code == 429:
+                # refused before processing: nothing was changed
+                message, retryable = _NOT_RUN, True
+            elif self.status_code < 400 or self.status_code >= 500 or self.status_code in (0, 408):
+                message = f"{message} {_UNKNOWN}"
+                retryable = False
+        elif 300 <= self.status_code < 400:
+            retryable = False  # a redirect is never followed, so repeating the call changes nothing
+        return error_envelope(code, message, retryable)
 
 
 @dataclass(frozen=True)
@@ -153,7 +175,9 @@ class CippClient:
             "scope": scope,
         }
         try:
-            resp = await self._client().post(url, data=form, headers={"Accept": "application/json"})
+            resp = await self._client().post(
+                url, data=form, headers={"Accept": "application/json"}, follow_redirects=False
+            )
         except httpx.RequestError as e:
             raise CippError(0, f"Network error requesting a CIPP access token: {type(e).__name__}") from e
         logger.info("cipp_api method=POST path=token status=%s", resp.status_code)
@@ -191,12 +215,30 @@ class CippClient:
     async def post(self, function: str, body: Any = None, params: dict[str, Any] | None = None) -> Any:
         return await self.request("POST", function, params=params, body={} if body is None else body)
 
-    async def request(self, method: str, function: str, params: dict[str, Any] | None = None, body: Any = None) -> Any:
-        """Call ``{base}/api/{function}``; retries once with the alternate OAuth scope on 401."""
+    async def request(
+        self,
+        method: str,
+        function: str,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        *,
+        replay: bool = True,
+    ) -> Any:
+        """Call ``{base}/api/{function}``; retries once with the alternate OAuth scope on 401.
+
+        ``replay=False`` disables retries (a GET that changes state); writes are never re-sent.
+        """
         if self.header_error:
             # A malformed URL header must never reach the network, token request included.
             raise CippError(400, self.header_error)
-        resp = await self._send(method, function, params, body, await self._bearers())
+        try:
+            return await self._request(method, function, params, body, replay)
+        except CippError as e:
+            e.write = method != "GET" or not replay
+            raise
+
+    async def _request(self, method: str, function: str, params, body, replay: bool) -> Any:
+        resp = await self._send(method, function, params, body, await self._bearers(), replay)
         if (
             resp.status_code == 401
             and not self._credentials.uses_api_key
@@ -204,11 +246,17 @@ class CippClient:
             and self._scopes()[1] not in self._tokens
         ):
             alternate = await self._token(self._scopes()[1])
-            resp = await self._send(method, function, params, body, [alternate])
-        return _handle(resp, method, function)
+            resp = await self._send(method, function, params, body, [alternate], replay)
+        return _handle(resp, method, function, write=method != "GET" or not replay)
 
     async def _send(
-        self, method: str, function: str, params: dict[str, Any] | None, body: Any, bearers: list[str]
+        self,
+        method: str,
+        function: str,
+        params: dict[str, Any] | None,
+        body: Any,
+        bearers: list[str],
+        replay: bool = True,
     ) -> httpx.Response:
         url = f"{self.base_url}/api/{function}"
         query = {k: _param_value(v) for k, v in (params or {}).items() if v is not None}
@@ -220,7 +268,9 @@ class CippClient:
             resp: httpx.Response | None = None
             error: CippError | None = None
             try:
-                resp = await self._client().request(method, url, params=query, json=body, headers=headers)
+                resp = await self._client().request(
+                    method, url, params=query, json=body, headers=headers, follow_redirects=False
+                )
                 status = resp.status_code
             except httpx.TimeoutException:
                 status, error = 0, CippError(0, f"Timed out calling CIPP ({method} {function})")
@@ -233,9 +283,9 @@ class CippClient:
                 method, function, status, (time.monotonic() - t0) * 1000, attempt,
             )
 
-            # 429 is refused before processing, so any method may retry it; other
-            # failures are retried only for reads, so a write never runs twice.
-            retryable = status == 429 or (method == "GET" and (status == 0 or status >= 500))
+            # Only reads are re-sent (429 / 5xx / network error); a write, or a GET that changes
+            # state, is sent exactly once. A 429 on a write comes back as "not executed, retry later".
+            retryable = replay and method == "GET" and (status == 429 or status == 0 or status >= 500)
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
@@ -265,14 +315,20 @@ def _retry_delay(resp: httpx.Response | None, attempt: int) -> float:
     return min(float(2**attempt), _MAX_BACKOFF_SECONDS)
 
 
-def _handle(resp: httpx.Response, method: str, function: str) -> Any:
+def _handle(resp: httpx.Response, method: str, function: str, write: bool = False) -> Any:
     if resp.status_code >= 400:
         raise CippError(resp.status_code, _error_message(resp, function))
+    if resp.status_code >= 300:  # redirects are never followed; the outcome is unknown
+        raise CippError(resp.status_code, f"CIPP answered {function} with a redirect (HTTP {resp.status_code}).")
     if not resp.content or not resp.content.strip():
+        if write:  # an empty answer confirms nothing for a change
+            raise CippError(resp.status_code, f"CIPP answered {function} with an empty response.")
         return None
     try:
         return resp.json()
     except ValueError:
+        if write:  # a non-JSON 200 on a write: the outcome is unknown
+            raise CippError(resp.status_code, f"CIPP answered {function} with a response that is not JSON.")
         return {"raw_response": resp.text[:2000]}
 
 
@@ -289,3 +345,60 @@ def _error_message(resp: httpx.Response, function: str) -> str:
             if value:
                 return f"{fallback}: {str(value)[:500]}"
     return fallback
+
+
+# GET functions that change state: never re-sent.
+_NO_REPLAY_FUNCTIONS = frozenset({"ExecExtensionSync"})
+
+
+class _WriteError(CippError):
+    """A failed write as seen by the generated tools: the tool layer returns ``to_envelope()`` as is."""
+
+    _code = "write_failed"
+
+    def to_envelope(self) -> str:
+        err = json.loads(super().to_envelope())
+        if self.status_code:
+            err["error"]["http_status"] = self.status_code
+        return json.dumps(err, ensure_ascii=False, separators=(",", ":"))
+
+
+class GeneratedClient:
+    """Adapter for the spec-generated tools (generated_tools/generated.py).
+
+    Wraps the per-request ``CippClient`` (same credentials, base URL, OAuth / API key handling and
+    header validation as the hand-written tools): the generated path ``/Function`` is sent as
+    ``{base}/api/Function`` and only the response body is returned. Reads are retried on 429/5xx
+    like the hand-written tools; a write, and any GET sent with ``side_effect=True``, is sent once
+    and never replayed.
+    """
+
+    def __init__(self, client: CippClient) -> None:
+        self._client = client
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        headers: dict[str, str] | None = None,
+        side_effect: bool = False,
+        **_unused: Any,
+    ) -> Any:
+        if _unused or headers or not path.startswith("/") or "/" in path[1:]:
+            raise CippError(400, "Unsupported request shape")
+        function = path[1:]
+        try:
+            return await self._client.request(
+                method.upper(),
+                function,
+                params=params,
+                body=json_body,
+                replay=function not in _NO_REPLAY_FUNCTIONS and not side_effect,
+            )
+        except CippError as e:
+            if e.write:
+                raise _WriteError(e.status_code, e.message, True) from e
+            raise

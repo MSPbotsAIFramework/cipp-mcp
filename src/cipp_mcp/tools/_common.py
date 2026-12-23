@@ -218,7 +218,7 @@ async def run_tool(
         return error_envelope("upstream_error", f"Unexpected error: {type(e).__name__}", True)
     logger.info("tool=%s outcome=ok ms=%d", name, _ms(started))
     if result is None:
-        result = {"result": None, "note": "CIPP returned an empty response."}
+        result = {"result": None, "note": "CIPP returned an empty response. If this call changed data, it may have executed; check the current state first."}
     return result if isinstance(result, str) else dump_json_capped(result)
 
 
