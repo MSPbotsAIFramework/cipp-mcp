@@ -14,6 +14,7 @@
 """Async client for a CIPP instance's API ({base}/api/{Function})."""
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -81,14 +82,25 @@ def classify_status(status_code: int) -> tuple[str, bool]:
 
 
 class CippError(Exception):
-    def __init__(self, status_code: int, message: str):
+    def __init__(self, status_code: int, message: str, write: bool = False):
         self.status_code = status_code
         self.message = message
+        self.write = write  # the failed call may have changed data
         super().__init__(f"CIPP API error {status_code}: {message}")
 
     def to_envelope(self) -> str:
         code, retryable = classify_status(self.status_code)
-        return error_envelope(code, self.message, retryable)
+        message = self.message
+        if self.write:
+            if self.status_code == 429:
+                # refused before processing: nothing was changed
+                message, retryable = "Not executed: CIPP is rate limiting. Try again in a moment.", True
+            elif self.status_code < 400 or self.status_code >= 500 or self.status_code in (0, 408):
+                message = f"{message} The change may have executed; check the current state before trying again."
+                retryable = False
+        elif 300 <= self.status_code < 400:
+            retryable = False  # a redirect is never followed, so repeating the call changes nothing
+        return error_envelope(code, message, retryable)
 
 
 @dataclass(frozen=True)
@@ -202,11 +214,18 @@ class CippClient:
     ) -> Any:
         """Call ``{base}/api/{function}``; retries once with the alternate OAuth scope on 401.
 
-        ``replay=False`` limits retries to HTTP 429 even for GET (a GET that changes state).
+        ``replay=False`` disables retries (a GET that changes state); writes are never re-sent.
         """
         if self.header_error:
             # A malformed URL header must never reach the network, token request included.
             raise CippError(400, self.header_error)
+        try:
+            return await self._request(method, function, params, body, replay)
+        except CippError as e:
+            e.write = method != "GET" or not replay
+            raise
+
+    async def _request(self, method: str, function: str, params, body, replay: bool) -> Any:
         resp = await self._send(method, function, params, body, await self._bearers(), replay)
         if (
             resp.status_code == 401
@@ -250,9 +269,9 @@ class CippClient:
                 method, function, status, (time.monotonic() - t0) * 1000, attempt,
             )
 
-            # 429 is refused before processing, so any method may retry it; other
-            # failures are retried only for reads, so a write never runs twice.
-            retryable = status == 429 or (replay and method == "GET" and (status == 0 or status >= 500))
+            # Only reads are re-sent (429 / 5xx / network error); a write, or a GET that changes
+            # state, is sent exactly once. A 429 on a write comes back as "not executed, retry later".
+            retryable = replay and method == "GET" and (status == 429 or status == 0 or status >= 500)
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
@@ -285,6 +304,8 @@ def _retry_delay(resp: httpx.Response | None, attempt: int) -> float:
 def _handle(resp: httpx.Response, method: str, function: str) -> Any:
     if resp.status_code >= 400:
         raise CippError(resp.status_code, _error_message(resp, function))
+    if resp.status_code >= 300:  # redirects are never followed; the outcome is unknown
+        raise CippError(resp.status_code, f"CIPP answered {function} with a redirect (HTTP {resp.status_code}).")
     if not resp.content or not resp.content.strip():
         return None
     try:
@@ -308,8 +329,19 @@ def _error_message(resp: httpx.Response, function: str) -> str:
     return fallback
 
 
-# GET functions that change state: never replayed after a 5xx / network error (only on 429).
+# GET functions that change state: never re-sent.
 _NO_REPLAY_FUNCTIONS = frozenset({"ExecExtensionSync"})
+
+
+class _WriteError(CippError):
+    """A failed write as seen by the generated tools: the tool layer returns ``to_envelope()`` as is."""
+
+    _code = "write_failed"
+
+    def to_envelope(self) -> str:
+        err = json.loads(super().to_envelope())
+        err["error"]["http_status"] = self.status_code
+        return json.dumps(err, ensure_ascii=False, separators=(",", ":"))
 
 
 class GeneratedClient:
@@ -338,10 +370,15 @@ class GeneratedClient:
         if _unused or headers or not path.startswith("/") or "/" in path[1:]:
             raise CippError(400, "Unsupported request shape")
         function = path[1:]
-        return await self._client.request(
-            method.upper(),
-            function,
-            params=params,
-            body=json_body,
-            replay=function not in _NO_REPLAY_FUNCTIONS and not side_effect,
-        )
+        try:
+            return await self._client.request(
+                method.upper(),
+                function,
+                params=params,
+                body=json_body,
+                replay=function not in _NO_REPLAY_FUNCTIONS and not side_effect,
+            )
+        except CippError as e:
+            if e.write:
+                raise _WriteError(e.status_code, e.message, True) from e
+            raise

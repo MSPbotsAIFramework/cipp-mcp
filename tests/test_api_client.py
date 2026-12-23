@@ -169,11 +169,13 @@ async def test_post_is_not_retried_on_5xx():
     assert len(rec.requests) == 1
 
 
-async def test_post_is_retried_on_429():
+async def test_post_is_not_resent_on_429():
     replies = iter([httpx.Response(429, headers={"Retry-After": "1"}), httpx.Response(200, json={"Results": "ok"})])
     rec = Recorder({"AddUser": lambda r: next(replies)})
-    assert await _client(rec, API_KEY).post("AddUser", {}) == {"Results": "ok"}
-    assert len(rec.requests) == 2
+    with pytest.raises(CippError) as err:
+        await _client(rec, API_KEY).post("AddUser", {})
+    assert err.value.status_code == 429
+    assert len(rec.requests) == 1
 
 
 async def test_empty_body_becomes_none():

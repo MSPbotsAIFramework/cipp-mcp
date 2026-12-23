@@ -113,8 +113,8 @@ async def test_state_changing_get_is_not_replayed_after_5xx(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_write_retried_on_429_and_read_retried_on_5xx(monkeypatch):
-    seq = {"w": [429, 200], "r": [502, 200]}
+async def test_write_sent_once_on_429_and_read_retried_on_5xx(monkeypatch):
+    seq = {"w": [429, 200], "r": [502, 200]}  # the second write reply must stay unused
 
     def handler(request):
         st = seq["w" if request.method == "POST" else "r"].pop(0)
@@ -122,9 +122,10 @@ async def test_write_retried_on_429_and_read_retried_on_5xx(monkeypatch):
 
     _transport(monkeypatch, handler)
     mcp = create_mcp_server(check_grant=lambda n: True)
-    await _call(mcp, "cipp_post_exec_run_backup", {"confirm": True})
+    out = await _call(mcp, "cipp_post_exec_run_backup", {"confirm": True})
+    assert out["error"]["retryable"] is True and "Not executed" in out["error"]["message"]
     await _call(mcp, "cipp_get_list_function_parameters", {"module": "CIPPCore"})
-    assert seq == {"w": [], "r": []}
+    assert seq == {"w": [200], "r": []}
 
 
 @pytest.mark.asyncio

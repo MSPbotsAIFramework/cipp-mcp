@@ -248,7 +248,9 @@ async def test_error_envelope(name):
                 return_value=httpx.Response(status, json={"message": "boom"}))
             data = json.loads(_text(await app.call_tool(name, _args(op))))
         assert data["error"]["code"] == code and data["error"]["http_status"] == status
-        assert data["error"]["retryable"] is (status != 404 and (op["method"] == "GET" or False) and op["cls"] not in ("write", "high_risk"))
+        is_write = op["method"] != "GET" and op["cls"] not in ("read", "restricted_read") or op["cls"] in ("write", "high_risk")
+        # 429: not executed, so it can be sent again; other failures are retryable only for reads
+        assert data["error"]["retryable"] is (status == 429 or (status == 500 and not is_write))
 
 
 @pytest.mark.asyncio

@@ -168,7 +168,7 @@ OPS = [{'name': 'cipp_get_list_scheduled_items',
  {'name': 'cipp_get_exec_extension_test',
   'method': 'GET',
   'path': '/ExecExtensionTest',
-  'cls': 'read',
+  'cls': 'restricted_read',
   'summary': 'Test Extension. Tests an extension',
   'params': [{'py': 'extension_name',
               'wire': 'extensionName',
@@ -241,7 +241,7 @@ OPS = [{'name': 'cipp_get_list_scheduled_items',
  {'name': 'cipp_get_list_extension_sync',
   'method': 'GET',
   'path': '/ListExtensionSync',
-  'cls': 'read',
+  'cls': 'restricted_read',
   'summary': 'List Extension Sync Jobs. Retrieves a list of extension sync jobs',
   'params': [],
   'body': None,
@@ -372,7 +372,7 @@ OPS = [{'name': 'cipp_get_list_scheduled_items',
  {'name': 'cipp_tools_get_exec_git_hub_action',
   'method': 'GET',
   'path': '/ExecGitHubAction',
-  'cls': 'read',
+  'cls': 'restricted_read',
   'summary': 'Execute GitHub Action (GET). Executes a GitHub action with GET method',
   'params': [{'py': 'action',
               'wire': 'Action',
@@ -427,7 +427,7 @@ OPS = [{'name': 'cipp_get_list_scheduled_items',
  {'name': 'cipp_tools_get_list_community_repos',
   'method': 'GET',
   'path': '/ListCommunityRepos',
-  'cls': 'read',
+  'cls': 'restricted_read',
   'summary': 'List Community Repositories. Retrieves a list of community repositories',
   'params': [],
   'body': None,
@@ -462,3 +462,20 @@ OPS = [{'name': 'cipp_get_list_scheduled_items',
            'desc': 'JSON object with fields: Command, Name, Parameters, Recurrence, ScheduledTime, TenantFilter (* = required)',
            'ct': 'application/json'},
   'oid': ''}]
+
+
+# Every generated tool is untested against a live account.
+UNTESTED = True
+
+# Response keys never returned, at any depth. Keys arrive lower-cased but not split (partnerUrl -> partnerurl).
+DROP_PATTERN = (
+    r"password|passwd|secret|token|(api|access|signing|shared|encryption|private)_?key|^keys?$|credential|certificate|signature|"
+    r"bearer|authorization|(^|_)(pin|otp)($|_)|connection_?string|"
+    r"cost(?!_?cent)|price|margin|profit|revenue|budget|(^|_)(bill|billing|hourly|pay|charge)_?rates?|(^|_)fees?($|_)|"
+    r"custom_?(field|propert)|url$|link|href|uri$|published_?id|report_?access|"
+    r"request_?body|automation_?params|uri_?params|^command(_?line)?$|command_?line|^scripts?$|script_?(output|text|content|body)|"
+    r"^traces?$|^logs?$|_logs?$|output|stdout|stderr|"
+    r"body|^notes?$|_notes?$|comment|"
+    r"e-?mail|^mails?$|other_?mails|smtp|proxy_?addresses|phone|mobile|user_?principal_?name|^upn$|^username$|^login$|"
+    r"extension_?attributes?"
+)

@@ -188,12 +188,12 @@ def create_mcp_server(settings: Settings | None = None, check_grant: Callable[[s
     for module in (core, tenants, identity, groups, mailboxes, security, standards, operations):
         module.register(mcp, client_factory)
 
-    from .generated_tools import generated
+    from .generated_tools import generated, generated_review
 
     def generated_client() -> GeneratedClient | None:
         client = get_client_from_context()
         return GeneratedClient(client) if client is not None else None
 
-    generated.register(mcp, generated_client, check_grant=check_grant)
+    generated.register(mcp, generated_client, check_grant=check_grant, shape=generated_review.shape)
 
     return mcp
