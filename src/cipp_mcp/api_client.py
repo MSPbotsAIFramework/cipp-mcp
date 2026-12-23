@@ -235,7 +235,7 @@ class CippClient:
         ):
             alternate = await self._token(self._scopes()[1])
             resp = await self._send(method, function, params, body, [alternate], replay)
-        return _handle(resp, method, function)
+        return _handle(resp, method, function, write=method != "GET" or not replay)
 
     async def _send(
         self,
@@ -301,7 +301,7 @@ def _retry_delay(resp: httpx.Response | None, attempt: int) -> float:
     return min(float(2**attempt), _MAX_BACKOFF_SECONDS)
 
 
-def _handle(resp: httpx.Response, method: str, function: str) -> Any:
+def _handle(resp: httpx.Response, method: str, function: str, write: bool = False) -> Any:
     if resp.status_code >= 400:
         raise CippError(resp.status_code, _error_message(resp, function))
     if resp.status_code >= 300:  # redirects are never followed; the outcome is unknown
@@ -311,6 +311,8 @@ def _handle(resp: httpx.Response, method: str, function: str) -> Any:
     try:
         return resp.json()
     except ValueError:
+        if write:  # a non-JSON 200 on a write: the outcome is unknown
+            raise CippError(resp.status_code, f"CIPP answered {function} with a response that is not JSON.")
         return {"raw_response": resp.text[:2000]}
 
 

@@ -284,3 +284,18 @@ async def test_limit_is_never_sent_upstream(monkeypatch):
     data = json.loads(text)
     assert data["count"] == 5 and "offset=7" in data["next"]
     assert "limit" not in str(seen[0].url) and "offset" not in str(seen[0].url)
+
+
+@pytest.mark.asyncio
+async def test_write_non_json_200_is_unknown_outcome(ctx, monkeypatch):
+    seen, err = await _write(monkeypatch, httpx.Response(200, headers={"content-type": "text/html"}, text="<html>login</html>"))
+    assert len(seen) == 1
+    assert "may have executed" in err["message"] and err["retryable"] is False
+
+
+@pytest.mark.asyncio
+async def test_read_non_json_200_still_returns_raw_response(ctx, monkeypatch):
+    reply = httpx.Response(200, headers={"content-type": "text/html"}, text="<html>x</html>")
+    monkeypatch.setattr(api_client, "_shared_http_client", httpx.AsyncClient(transport=httpx.MockTransport(lambda r: reply)))
+    data = await CippClient(CippCredentials(base_url=BASE, api_key="k")).get("ListUsers")
+    assert data == {"raw_response": "<html>x</html>"}
